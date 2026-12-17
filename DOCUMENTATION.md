@@ -252,7 +252,7 @@ Returns the system `AudioFormat` expected by `playAudio()`.
 
 * **`Config`**: Terminal initialization configuration.
 
-  * `std::array<ColorRGB, 16> pallete = CONBACK_DEFAULT_PALETTE;` (note exact field spelling)
+  * `std::array<ColorRGB, 16> palette = CONBACK_DEFAULT_PALETTE;` 
 
   * `bool cursorVisibility = true;`
 
