@@ -1,3 +1,0 @@
-D:/Code/Tools/consoleBackendCpp/src/build/CMakeFiles/termokit.dir
-D:/Code/Tools/consoleBackendCpp/src/build/CMakeFiles/ALL_BUILD.dir
-D:/Code/Tools/consoleBackendCpp/src/build/CMakeFiles/ZERO_CHECK.dir
