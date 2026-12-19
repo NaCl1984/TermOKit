@@ -171,9 +171,9 @@ void TerminalHandler::setPalette(const std::array<ColorRGB, 16>& palette) {
         std::wostringstream woss;
         for (int i = 0; i < 16; ++i) {
             woss << L"\x1b]4;" << std::dec << i << L";#"
-                 << std::hex << std::setfill(L'0') << std::setw(2) << static_cast<int>(m_palette[i].r)
-                 << std::hex << std::setfill(L'0') << std::setw(2) << static_cast<int>(m_palette[i].g)
                  << std::hex << std::setfill(L'0') << std::setw(2) << static_cast<int>(m_palette[i].b)
+                 << std::hex << std::setfill(L'0') << std::setw(2) << static_cast<int>(m_palette[i].g)
+                 << std::hex << std::setfill(L'0') << std::setw(2) << static_cast<int>(m_palette[i].r)
                  << L"\x07";
         }
         const std::wstring wseq = woss.str();
