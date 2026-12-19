@@ -90,6 +90,16 @@ Prints a null-terminated C-string at the current cursor position.
 
 Prints a null-terminated C-string starting at `(cursorPosX, cursorPosY)`.
 
+#### `void printStr(const char32_t* str)`
+
+Prints a null-terminated UTF-32 string (full Unicode range `U+0000`–`U+10FFFF`) at the current cursor position.
+
+* **Encoding behavior:** On Windows, code points above `U+FFFF` are encoded as UTF-16 surrogate pairs for `WriteConsoleW`. On Linux, code points are encoded as UTF-8. Invalid code points (`> U+10FFFF` or lone surrogates `U+D800`–`U+DFFF`) are replaced with `U+FFFD`.
+
+#### `void printStr(const char32_t* str, int cursorPosX, int cursorPosY)`
+
+Prints a null-terminated UTF-32 string starting at `(cursorPosX, cursorPosY)`.
+
 #### `void printStr16Colors(const std::vector<ConBackChar>& str)`
 
 Prints a sequence of characters with per-character 4-bit foreground and background palette indices.
