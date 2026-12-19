@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 #include <string>
+#include <cstdint>
 
 #ifdef _WIN32
     #include <windows.h>
@@ -38,6 +39,32 @@ std::string wcharToUtf8(wchar_t ch) {
     return out;
 }
 
+std::string codepointToUtf8(char32_t ch) {
+    uint32_t cp = static_cast<uint32_t>(ch);
+    if (cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+        cp = 0xFFFD;
+    }
+
+    std::string out;
+    if (cp < 0x80U) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800U) {
+        out.push_back(static_cast<char>(0xC0U | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+        out.push_back(static_cast<char>(0xE0U | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+        out.push_back(static_cast<char>(0xF0U | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+
+    return out;
+}
+
 std::string makeTrueColorFg(ColorRGB c) {
     return "\x1b[38;2;" + std::to_string(c.r) + ";" + std::to_string(c.g) + ";" + std::to_string(c.b) + "m";
 }
@@ -47,6 +74,59 @@ std::string makeTrueColorBg(ColorRGB c) {
 }
 
 } // namespace
+
+void RenderHandler::printStr(const char32_t* str){
+    if (!str) return;
+
+#ifdef _WIN32
+
+    std::wstring wideStr;
+    for (const char32_t* p = str; *p != U'\0'; ++p) {
+        uint32_t cp = static_cast<uint32_t>(*p);
+        if (cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+            wideStr.push_back(L'\uFFFD');
+        } else if (cp <= 0xFFFFU) {
+            wideStr.push_back(static_cast<wchar_t>(cp));
+        } else {
+            cp -= 0x10000U;
+            wideStr.push_back(static_cast<wchar_t>(0xD800U + (cp >> 10)));
+            wideStr.push_back(static_cast<wchar_t>(0xDC00U + (cp & 0x3FFU)));
+        }
+    }
+    if (wideStr.empty()) return;
+    
+    WriteConsoleW(m_term.hConsoleOut, wideStr.c_str(), static_cast<DWORD>(wideStr.size()), nullptr, nullptr);
+#elif defined(__linux__)
+std::string out;
+    for (const char32_t* p = str; *p != U'\0'; ++p) {
+        out += codepointToUtf8(*p);
+    }
+    if (out.empty()) return;
+
+    const char syncStart[] = "\x1b[?2026h";
+    const char syncEnd[] = "\x1b[?2026l";
+    (void)write(STDOUT_FILENO, syncStart, sizeof(syncStart) - 1);
+
+    const char* p = out.data();
+    size_t len = out.size();
+    while (len > 0) {
+        const ssize_t w = write(STDOUT_FILENO, p, len);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        p += static_cast<size_t>(w);
+        len -= static_cast<size_t>(w);
+    }
+
+    (void)write(STDOUT_FILENO, syncEnd, sizeof(syncEnd) - 1);
+#endif
+}
+
+void RenderHandler::printStr(const char32_t* str, int cursorPosX, int cursorPosY){
+    m_term.setCursorPos(cursorPosX, cursorPosY);
+    printStr(str);
+}
 
 void RenderHandler::printStr(const char* str) {
     if (!str) return;
