@@ -37,3 +37,11 @@
     #define TOK_HAS_GAMEPAD 1
     #define TOK_HAS_AUDIO 1
 #endif
+
+#if !defined(TOK_HAS_PIPEWIRE)
+    #define TOK_HAS_PIPEWIRE 0
+#endif
+
+#if defined(__unix__) && !defined(__APPLE__) && TOK_HAS_AUDIO && !TOK_HAS_PIPEWIRE
+    #error "Audio module is enabled, but PipeWire (libpipewire-0.3 / libspa-0.2) was not found"
+#endif

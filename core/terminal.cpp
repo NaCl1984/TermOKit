@@ -106,6 +106,7 @@ void TerminalHandler::init() {
     cfmakeraw(&raw);
     raw.c_cc[VMIN] = 0;
     raw.c_cc[VTIME] = 0;
+    raw.c_oflag |= (OPOST | ONLCR);
     tcsetattr(STDIN_FILENO, TCSANOW, &raw);
 
     const char enableSeq[] = "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1003h\x1b[?1004h\x1b[>11u\x1b[?u";

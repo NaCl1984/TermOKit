@@ -112,6 +112,139 @@ uint32_t InputManager::crc32DualsenseBt(const uint8_t* data, size_t len) {
 
 #endif
 
+#ifdef _WIN32
+    #if TOK_HAS_MOUSE
+LRESULT CALLBACK InputManager::RawMouseWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+if (msg == WM_INPUT) {
+    auto* self = reinterpret_cast<InputManager*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (self) {
+        self->onRawMouseInput(reinterpret_cast<HRAWINPUT>(lParam));
+    }
+    return 0;
+}
+return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+void InputManager::onRawMouseInput(HRAWINPUT hRawInput) {
+UINT size = 0;
+if (GetRawInputData(hRawInput, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 || size == 0) {
+    return;
+}
+
+alignas(RAWINPUT) BYTE stackBuf[sizeof(RAWINPUT) + 64];
+BYTE* buf = (size <= sizeof(stackBuf)) ? stackBuf : new BYTE[size];
+
+if (GetRawInputData(hRawInput, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == size) {
+    const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
+    if (raw->header.dwType == RIM_TYPEMOUSE) {
+        const RAWMOUSE& m = raw->data.mouse;
+        if ((m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+        }
+    }
+}
+
+if (buf != stackBuf) {
+    delete[] buf;
+}
+}
+
+bool InputManager::createRawMouseWindow() {
+if (rawMouseHwnd_) return true;
+
+HINSTANCE hInstance = GetModuleHandleW(nullptr);
+const wchar_t* kClassName = L"TermOKitRawInputMsgOnly";
+
+WNDCLASSEXW wc{};
+wc.cbSize = sizeof(wc);
+wc.lpfnWndProc = &InputManager::RawMouseWndProc;
+wc.hInstance = hInstance;
+wc.lpszClassName = kClassName;
+
+rawMouseClass_ = RegisterClassExW(&wc);
+if (!rawMouseClass_ && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    return false;
+}
+
+rawMouseHwnd_ = CreateWindowExW(
+    0, kClassName, L"", 0, 0, 0, 0, 0,
+    HWND_MESSAGE, nullptr, hInstance, nullptr
+);
+if (!rawMouseHwnd_) {
+    destroyRawMouseWindow();
+    return false;
+}
+
+SetWindowLongPtrW(rawMouseHwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+return true;
+}
+
+void InputManager::destroyRawMouseWindow() {
+stopMouseCapture();
+
+if (rawMouseHwnd_) {
+    SetWindowLongPtrW(rawMouseHwnd_, GWLP_USERDATA, 0);
+    DestroyWindow(rawMouseHwnd_);
+    rawMouseHwnd_ = nullptr;
+}
+if (rawMouseClass_) {
+    UnregisterClassW(reinterpret_cast<LPCWSTR>(rawMouseClass_), GetModuleHandleW(nullptr));
+    rawMouseClass_ = 0;
+}
+}
+
+bool InputManager::startMouseCapture(bool confineToTopLeftPixel) {
+if (!createRawMouseWindow()) return false;
+
+if (!rawMouseRegistered_) {
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01;
+    rid.usUsage = 0x02;
+    rid.dwFlags = RIDEV_INPUTSINK | RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE;
+    rid.hwndTarget = rawMouseHwnd_;
+
+    if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) return false;
+    rawMouseRegistered_ = true;
+}
+
+if (confineToTopLeftPixel && !mouseClipped_) {
+    hadPrevClipRect_ = (GetClipCursor(&prevClipRect_) != FALSE);
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT target{0, 0, 1, 1};
+    if (GetMonitorInfoW(mon, &mi)) {
+        target = {mi.rcWork.left, mi.rcWork.top, mi.rcWork.left + 1, mi.rcWork.top + 1};
+    }
+
+    mouseClipped_ = (ClipCursor(&target) != FALSE);
+}
+
+return true;
+}
+
+void InputManager::stopMouseCapture() {
+if (mouseClipped_) {
+    ClipCursor(hadPrevClipRect_ ? &prevClipRect_ : nullptr);
+    mouseClipped_ = false;
+    hadPrevClipRect_ = false;
+}
+
+if (rawMouseRegistered_ && rawMouseHwnd_) {
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01;
+    rid.usUsage = 0x02;
+    rid.dwFlags = RIDEV_REMOVE;
+    rid.hwndTarget = nullptr;
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
+    rawMouseRegistered_ = false;
+}
+}
+    #endif
+#endif
+
 void InputManager::pullingCycle() {
     while (pullRunning.load(std::memory_order_relaxed)) {
         pullInput();

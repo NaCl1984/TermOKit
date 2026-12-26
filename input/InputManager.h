@@ -45,6 +45,9 @@ private:
     uint16_t mouseX = 0;
     uint16_t mouseY = 0;
     uint32_t prevMouseBtnsState = 0;
+
+    std::atomic<int> mouseDeltaX{0};
+    std::atomic<int> mouseDeltaY{0};
 #endif
 
 #if TOK_HAS_KEYBOARD
@@ -103,6 +106,28 @@ private:
     std::array<float, 2> m_prevGamepadVibrationM{{-1.0f, -1.0f}};
 #endif
 
+#ifdef _WIN32
+    #if TOK_HAS_MOUSE
+    bool isFirstCaptureOn = true;
+    bool isCaptured = false;
+    bool needCapture = false;
+    
+    HWND rawMouseHwnd_ = nullptr;
+    ATOM rawMouseClass_ = 0;
+    bool rawMouseRegistered_ = false;
+    bool mouseClipped_ = false;
+    RECT prevClipRect_{};
+    bool hadPrevClipRect_ = false;
+
+    static LRESULT CALLBACK RawMouseWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    void onRawMouseInput(HRAWINPUT hRawInput);
+    bool createRawMouseWindow();
+    void destroyRawMouseWindow();
+    bool startMouseCapture(bool confineToTopLeftPixel = false);
+    void stopMouseCapture();
+    #endif
+#endif
+
     void pullingCycle();
 
 public:
@@ -117,7 +142,14 @@ public:
         m_transferBuffer.reserve(PULLING_MASK);
     }
 
-    ~InputManager() { stopPulling(); }
+    ~InputManager() { 
+        stopPulling(); 
+        #ifdef _WIN32
+            #if TOK_HAS_MOUSE
+                destroyRawMouseWindow();
+            #endif
+        #endif
+    }
 
     void startPulling() {
         if (pullRunning.load(std::memory_order_acquire)) return;
@@ -153,6 +185,16 @@ public:
         x = mouseX;
         y = mouseY;
     }
+
+    void getMouseDeltaPos(int& x, int&y) noexcept{
+        x = mouseDeltaX.exchange(0, std::memory_order_acq_rel);
+        y = mouseDeltaY.exchange(std::memory_order_relaxed);
+    }
+
+    void setMouseCapture(bool c) noexcept{
+        needCapture = c;
+    }
+
 #endif
 
 #if TOK_HAS_GAMEPAD
