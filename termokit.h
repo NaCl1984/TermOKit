@@ -308,6 +308,12 @@ public:
     void getMousePosition(uint16_t& x, uint16_t& y) { inmng.getMousePos(x, y); }
     void setMouseScrollCallback(std::function<void(int16_t)> func) { mouseScrollCallback = std::move(func); }
     void clearMouseScrollCallback() { mouseScrollCallback = nullptr; }
+    void setMouseCapture(bool c){
+        inmng.setMouseCapture(c);
+    }
+    void getMousePosDelta(int64_t& dx, int64_t& dy){
+        inmng.getMouseDeltaPos(dx, dy);
+    }
 #endif
 
     // Gamepad helpers

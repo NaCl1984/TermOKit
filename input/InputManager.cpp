@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <utility>
+#include <iostream>
 
 #if TOK_HAS_GAMEPAD
     #ifdef _WIN32
@@ -70,6 +71,31 @@ inline float normalizeAxisUnsigned(int32_t val, int32_t minVal, int32_t maxVal) 
     #endif
 #endif
 
+#if defined(_WIN32) && TOK_HAS_MOUSE
+    std::atomic<bool> g_mouseHookBlockClicks{false};
+    std::atomic<HWND> g_consoleHwnd{nullptr};
+    std::atomic<uint32_t> g_hookMouseBtns{0};
+
+    LRESULT CALLBACK LowLevelMouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+        if (nCode == HC_ACTION && g_mouseHookBlockClicks.load(std::memory_order_relaxed)) {
+            switch (wParam) {
+                case WM_LBUTTONDOWN: g_hookMouseBtns.fetch_or(FROM_LEFT_1ST_BUTTON_PRESSED, std::memory_order_release);  return 1;
+                case WM_LBUTTONUP:   g_hookMouseBtns.fetch_and(~FROM_LEFT_1ST_BUTTON_PRESSED, std::memory_order_release); return 1;
+                case WM_MBUTTONDOWN: g_hookMouseBtns.fetch_or(FROM_LEFT_2ND_BUTTON_PRESSED, std::memory_order_release);  return 1;
+                case WM_MBUTTONUP:   g_hookMouseBtns.fetch_and(~FROM_LEFT_2ND_BUTTON_PRESSED, std::memory_order_release); return 1;
+                case WM_RBUTTONDOWN: g_hookMouseBtns.fetch_or(RIGHTMOST_BUTTON_PRESSED, std::memory_order_release);       return 1;
+                case WM_RBUTTONUP:   g_hookMouseBtns.fetch_and(~RIGHTMOST_BUTTON_PRESSED, std::memory_order_release);      return 1;
+                case WM_XBUTTONDOWN:
+                case WM_XBUTTONUP:
+                    return 1;
+                default:
+                    break;
+            }
+        }
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
+#endif
+
 } // namespace
 
 #if TOK_HAS_GAMEPAD && defined(_WIN32)
@@ -114,6 +140,7 @@ uint32_t InputManager::crc32DualsenseBt(const uint8_t* data, size_t len) {
 
 #ifdef _WIN32
     #if TOK_HAS_MOUSE
+
 LRESULT CALLBACK InputManager::RawMouseWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 if (msg == WM_INPUT) {
     auto* self = reinterpret_cast<InputManager*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
@@ -126,122 +153,433 @@ return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
 void InputManager::onRawMouseInput(HRAWINPUT hRawInput) {
-UINT size = 0;
-if (GetRawInputData(hRawInput, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 || size == 0) {
-    return;
+    UINT size = 0;
+    if (GetRawInputData(hRawInput, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 || size == 0) {
+        return;
+    }
+
+    alignas(RAWINPUT) BYTE stackBuf[sizeof(RAWINPUT) + 64];
+    BYTE* buf = (size <= sizeof(stackBuf)) ? stackBuf : new BYTE[size];
+
+    if (GetRawInputData(hRawInput, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == size) {
+        const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
+        if (raw->header.dwType == RIM_TYPEMOUSE) {
+            const RAWMOUSE& m = raw->data.mouse;
+            if ((m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                mouseDeltaX.fetch_add(m.lLastX, std::memory_order_relaxed);
+                mouseDeltaY.fetch_add(m.lLastY, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    if (buf != stackBuf) {
+        delete[] buf;
+    }
 }
 
-alignas(RAWINPUT) BYTE stackBuf[sizeof(RAWINPUT) + 64];
-BYTE* buf = (size <= sizeof(stackBuf)) ? stackBuf : new BYTE[size];
+bool InputManager::createRawMouseWindow() {
+    if (rawMouseHwnd_) return true;
 
-if (GetRawInputData(hRawInput, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == size) {
-    const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
-    if (raw->header.dwType == RIM_TYPEMOUSE) {
-        const RAWMOUSE& m = raw->data.mouse;
-        if ((m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+    HINSTANCE hInstance = GetModuleHandleW(nullptr);
+    const wchar_t* kClassName = L"TermOKitRawInputMsgOnly";
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &InputManager::RawMouseWndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = kClassName;
+
+    rawMouseClass_ = RegisterClassExW(&wc);
+    if (!rawMouseClass_ && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+
+    rawMouseHwnd_ = CreateWindowExW(
+        0, kClassName, L"", 0, 0, 0, 0, 0,
+        HWND_MESSAGE, nullptr, hInstance, nullptr
+    );
+    if (!rawMouseHwnd_) {
+        destroyRawMouseWindow();
+        return false;
+    }
+
+    SetWindowLongPtrW(rawMouseHwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    return true;
+}
+
+void InputManager::destroyRawMouseWindow() {
+    stopMouseCapture();
+    uninstallMouseHook();
+
+    if (rawMouseHwnd_) {
+        SetWindowLongPtrW(rawMouseHwnd_, GWLP_USERDATA, 0);
+        DestroyWindow(rawMouseHwnd_);
+        rawMouseHwnd_ = nullptr;
+    }
+    if (rawMouseClass_) {
+        UnregisterClassW(reinterpret_cast<LPCWSTR>(rawMouseClass_), GetModuleHandleW(nullptr));
+        rawMouseClass_ = 0;
+    }
+}
+
+bool InputManager::startMouseCapture(bool confineToTopLeftPixel) {
+    if (!createRawMouseWindow()) return false;
+
+    if (!rawMouseRegistered_) {
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = 0x01;
+        rid.usUsage = 0x02;
+        rid.dwFlags = RIDEV_INPUTSINK | RIDEV_NOLEGACY;
+        rid.hwndTarget = rawMouseHwnd_;
+
+        if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) return false;
+        rawMouseRegistered_ = true;
+    }
+
+    if (confineToTopLeftPixel && !mouseClipped_) {
+        hadPrevClipRect_ = (GetClipCursor(&prevClipRect_) != FALSE);
+
+        POINT pt{};
+        GetCursorPos(&pt);
+        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        RECT target{0, 0, 1, 1};
+        if (GetMonitorInfoW(mon, &mi)) {
+            target = {mi.rcWork.left, mi.rcWork.top, mi.rcWork.left + 1, mi.rcWork.top + 1};
+        }
+
+        mouseClipped_ = (ClipCursor(&target) != FALSE);
+        installMouseHook();
+    }
+
+    return true;
+}
+
+void InputManager::stopMouseCapture() {
+    if (mouseClipped_) {
+        ClipCursor(hadPrevClipRect_ ? &prevClipRect_ : nullptr);
+        mouseClipped_ = false;
+        hadPrevClipRect_ = false;
+    }
+
+    if (rawMouseRegistered_ && rawMouseHwnd_) {
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = 0x01;
+        rid.usUsage = 0x02;
+        rid.dwFlags = RIDEV_REMOVE;
+        rid.hwndTarget = nullptr;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+        rawMouseRegistered_ = false;
+    }
+
+    uninstallMouseHook();
+}
+
+void InputManager::installMouseHook() {
+    if (mouseHook_) return;
+    g_mouseHookBlockClicks.store(true, std::memory_order_release);
+    mouseHook_ = SetWindowsHookExW(
+        WH_MOUSE_LL,
+        &LowLevelMouseHookProc,
+        GetModuleHandleW(nullptr),
+        0
+    );
+}
+
+void InputManager::uninstallMouseHook() {
+    g_hookMouseBtns.store(0, std::memory_order_release);
+    g_mouseHookBlockClicks.store(false, std::memory_order_release);
+    if (mouseHook_) {
+        UnhookWindowsHookEx(mouseHook_);
+        mouseHook_ = nullptr;
+    }
+}
+
+    #endif
+#endif
+
+#if defined(__linux__) && TOK_HAS_X11
+    #if TOK_HAS_MOUSE
+
+bool InputManager::startX11MouseCapture() {
+    if (x11PointerGrabbed_ && x11RawSubscribed_) return true;
+
+    XInitThreads();
+
+    if (!x11Display_) {
+        x11Display_ = XOpenDisplay(nullptr);
+        if (!x11Display_) return false;
+        x11Root_ = DefaultRootWindow(x11Display_);
+    }
+
+    if (!x11BlankCursor_) {
+        char data[1] = {0};
+        Pixmap blank = XCreateBitmapFromData(x11Display_, x11Root_, data, 1, 1);
+        if (blank != 0) {
+            XColor dummy{};
+            x11BlankCursor_ = XCreatePixmapCursor(
+                x11Display_, blank, blank, &dummy, &dummy, 0, 0
+            );
+            XFreePixmap(x11Display_, blank);
+        }
+    }
+
+    if (!x11PointerGrabbed_) {
+        const unsigned int mask = ButtonPressMask | ButtonReleaseMask;
+        const int grabRes = XGrabPointer(
+            x11Display_,
+            x11Root_,
+            0,
+            mask,
+            GrabModeAsync,
+            GrabModeAsync,
+            x11Root_,
+            x11BlankCursor_ ? x11BlankCursor_ : 0L,
+            CurrentTime
+        );
+        if (grabRes != GrabSuccess) {
+            return false;
+        }
+        XFlush(x11Display_);
+        x11PointerGrabbed_ = true;
+    }
+
+    if (!x11RawDisplay_) {
+        x11RawDisplay_ = XOpenDisplay(nullptr);
+        if (!x11RawDisplay_) {
+            stopX11MouseCapture();
+            return false;
+        }
+        x11RawRoot_ = DefaultRootWindow(x11RawDisplay_);
+    }
+
+    if (!x11RawXiInitialized_) {
+        int event = 0;
+        int error = 0;
+        if (!XQueryExtension(
+                x11RawDisplay_,
+                "XInputExtension",
+                &x11RawXiOpcode_,
+                &event,
+                &error)) {
+            stopX11MouseCapture();
+            return false;
+        }
+
+        int major = 2;
+        int minor = 0;
+        if (XIQueryVersion(x11RawDisplay_, &major, &minor) != Success || major < 2) {
+            stopX11MouseCapture();
+            return false;
+        }
+        x11RawXiInitialized_ = true;
+    }
+
+    if (!x11RawSubscribed_) {
+        unsigned char rawMask[XIMaskLen(XI_RawMotion)] = {};
+        XISetMask(rawMask, XI_RawMotion);
+
+        XIEventMask eventMask{};
+        eventMask.deviceid = XIAllDevices;
+        eventMask.mask_len = sizeof(rawMask);
+        eventMask.mask = rawMask;
+
+        x11AllowedSourceIds_.clear();
+        int deviceCount = 0;
+        if (XIDeviceInfo* devices = XIQueryDevice(x11RawDisplay_, XIAllDevices, &deviceCount)) {
+            for (int i = 0; i < deviceCount; ++i) {
+                const XIDeviceInfo& dev = devices[i];
+                if (dev.use != XISlavePointer || !dev.enabled) continue;
+
+                bool hasAbs = false;
+                int relAxes = 0;
+                int buttons = 0;
+                for (int c = 0; c < dev.num_classes; ++c) {
+                    if (dev.classes[c]->type == XIValuatorClass) {
+                        auto* val = reinterpret_cast<XIValuatorClassInfo*>(dev.classes[c]);
+                        if (val->mode == XIModeAbsolute) hasAbs = true;
+                        else if (val->mode == XIModeRelative) ++relAxes;
+                    } else if (dev.classes[c]->type == XIButtonClass) {
+                        auto* btn = reinterpret_cast<XIButtonClassInfo*>(dev.classes[c]);
+                        buttons = std::max(buttons, static_cast<int>(btn->num_buttons));
+                    }
+                }
+                if (!hasAbs && relAxes >= 2 && buttons >= 3) {
+                    if (std::find(
+                            x11AllowedSourceIds_.begin(),
+                            x11AllowedSourceIds_.end(),
+                            dev.deviceid
+                        ) == x11AllowedSourceIds_.end()) {
+                        x11AllowedSourceIds_.push_back(dev.deviceid);
+                    }
+                }
+            }
+            XIFreeDeviceInfo(devices);
+        }
+
+        if (XISelectEvents(x11RawDisplay_, x11RawRoot_, &eventMask, 1) != Success) {
+            stopX11MouseCapture();
+            return false;
+        }
+        XFlush(x11RawDisplay_);
+        x11RawSubscribed_ = true;
+    }
+
+    return true;
+}
+
+void InputManager::stopX11MouseCapture() {
+    if (x11RawDisplay_) {
+        if (x11RawSubscribed_ && x11RawXiInitialized_) {
+            unsigned char emptyMask[XIMaskLen(XI_RawMotion)] = {};
+            XIEventMask eventMask{};
+            eventMask.deviceid = XIAllDevices;
+            eventMask.mask_len = sizeof(emptyMask);
+            eventMask.mask = emptyMask;
+            XISelectEvents(x11RawDisplay_, x11RawRoot_, &eventMask, 1);
+            x11RawSubscribed_ = false;
+        }
+        XFlush(x11RawDisplay_);
+        XCloseDisplay(x11RawDisplay_);
+        x11RawDisplay_ = nullptr;
+    }
+    x11RawRoot_ = 0;
+    x11RawXiOpcode_ = 0;
+    x11RawXiInitialized_ = false;
+    x11AllowedSourceIds_.clear();
+
+    if (!x11Display_) return;
+
+    if (x11PointerGrabbed_) {
+        XUngrabPointer(x11Display_, CurrentTime);
+        x11PointerGrabbed_ = false;
+    }
+
+    if (x11BlankCursor_) {
+        XFreeCursor(x11Display_, x11BlankCursor_);
+        x11BlankCursor_ = 0;
+    }
+
+    XFlush(x11Display_);
+    XCloseDisplay(x11Display_);
+    x11Display_ = nullptr;
+    x11Root_ = 0;
+}
+
+void InputManager::pollX11MouseCapture() {
+    if (!x11PointerGrabbed_ || !x11Display_) return;
+
+    if (x11RawDisplay_ && x11RawSubscribed_) {
+        while (XPending(x11RawDisplay_) > 0) {
+            XEvent ev{};
+            XNextEvent(x11RawDisplay_, &ev);
+
+            if (ev.type == GenericEvent && ev.xcookie.extension == x11RawXiOpcode_) {
+                if (!XGetEventData(x11RawDisplay_, &ev.xcookie)) {
+                    continue;
+                }
+
+                if (ev.xcookie.evtype == XI_RawMotion && ev.xcookie.data != nullptr) {
+                    auto* raw = static_cast<XIRawEvent*>(ev.xcookie.data);
+
+                    const bool allowed = std::find(
+                        x11AllowedSourceIds_.begin(),
+                        x11AllowedSourceIds_.end(),
+                        raw->sourceid
+                    ) != x11AllowedSourceIds_.end();
+                    if (!allowed) {
+                        XFreeEventData(x11RawDisplay_, &ev.xcookie);
+                        continue;
+                    }
+
+                    double dx = 0.0;
+                    double dy = 0.0;
+                    int valueIndex = 0;
+
+                    if (raw->raw_values != nullptr) {
+                        for (int i = 0; i < raw->valuators.mask_len * 8; ++i) {
+                            if (!XIMaskIsSet(raw->valuators.mask, i)) {
+                                continue;
+                            }
+                            const double value = raw->raw_values[valueIndex++];
+                            if (i == 0) dx = value;
+                            else if (i == 1) dy = value;
+                        }
+                    }
+
+                    const int64_t deltaX = static_cast<int64_t>(std::llround(dx));
+                    const int64_t deltaY = static_cast<int64_t>(std::llround(dy));
+
+                    if (deltaX != 0) {
+                        mouseDeltaX.fetch_add(deltaX, std::memory_order_relaxed);
+                    }
+                    if (deltaY != 0) {
+                        mouseDeltaY.fetch_add(deltaY, std::memory_order_relaxed);
+                    }
+                }
+
+                XFreeEventData(x11RawDisplay_, &ev.xcookie);
+            }
+        }
+    }
+
+    while (XPending(x11Display_) > 0) {
+        XEvent ev{};
+        XNextEvent(x11Display_, &ev);
+
+        if (ev.type == ButtonPress || ev.type == ButtonRelease) {
+            const bool isDown = (ev.type == ButtonPress);
+
+            if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) {
+                if (isDown) {
+                    const int16_t delta = (ev.xbutton.button == Button4) ? 1 : -1;
+                    m_transferBuffer.push_back(
+                        static_cast<KeyEvent>(MouseEvent{
+                            2U,
+                            static_cast<uint16_t>(MouseKey::Count),
+                            false,
+                            delta
+                        })
+                    );
+                }
+            } else {
+                MouseKey mk = MouseKey::Count;
+                uint32_t bit = 0;
+
+                if (ev.xbutton.button == Button1) {
+                    mk = MouseKey::Left;
+                    bit = 1U << 0;
+                } else if (ev.xbutton.button == Button2) {
+                    mk = MouseKey::Middle;
+                    bit = 1U << 1;
+                } else if (ev.xbutton.button == Button3) {
+                    mk = MouseKey::Right;
+                    bit = 1U << 2;
+                }
+
+                if (mk != MouseKey::Count) {
+                    const uint32_t nextMask = isDown
+                        ? (prevMouseBtnsState | bit)
+                        : (prevMouseBtnsState & ~bit);
+
+                    if (nextMask != prevMouseBtnsState) {
+                        m_transferBuffer.push_back(
+                            static_cast<KeyEvent>(MouseEvent{
+                                2U,
+                                static_cast<uint16_t>(mk),
+                                isDown,
+                                0
+                            })
+                        );
+                        prevMouseBtnsState = nextMask;
+                    }
+                }
+            }
         }
     }
 }
 
-if (buf != stackBuf) {
-    delete[] buf;
-}
-}
-
-bool InputManager::createRawMouseWindow() {
-if (rawMouseHwnd_) return true;
-
-HINSTANCE hInstance = GetModuleHandleW(nullptr);
-const wchar_t* kClassName = L"TermOKitRawInputMsgOnly";
-
-WNDCLASSEXW wc{};
-wc.cbSize = sizeof(wc);
-wc.lpfnWndProc = &InputManager::RawMouseWndProc;
-wc.hInstance = hInstance;
-wc.lpszClassName = kClassName;
-
-rawMouseClass_ = RegisterClassExW(&wc);
-if (!rawMouseClass_ && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-    return false;
-}
-
-rawMouseHwnd_ = CreateWindowExW(
-    0, kClassName, L"", 0, 0, 0, 0, 0,
-    HWND_MESSAGE, nullptr, hInstance, nullptr
-);
-if (!rawMouseHwnd_) {
-    destroyRawMouseWindow();
-    return false;
-}
-
-SetWindowLongPtrW(rawMouseHwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-return true;
-}
-
-void InputManager::destroyRawMouseWindow() {
-stopMouseCapture();
-
-if (rawMouseHwnd_) {
-    SetWindowLongPtrW(rawMouseHwnd_, GWLP_USERDATA, 0);
-    DestroyWindow(rawMouseHwnd_);
-    rawMouseHwnd_ = nullptr;
-}
-if (rawMouseClass_) {
-    UnregisterClassW(reinterpret_cast<LPCWSTR>(rawMouseClass_), GetModuleHandleW(nullptr));
-    rawMouseClass_ = 0;
-}
-}
-
-bool InputManager::startMouseCapture(bool confineToTopLeftPixel) {
-if (!createRawMouseWindow()) return false;
-
-if (!rawMouseRegistered_) {
-    RAWINPUTDEVICE rid{};
-    rid.usUsagePage = 0x01;
-    rid.usUsage = 0x02;
-    rid.dwFlags = RIDEV_INPUTSINK | RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE;
-    rid.hwndTarget = rawMouseHwnd_;
-
-    if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) return false;
-    rawMouseRegistered_ = true;
-}
-
-if (confineToTopLeftPixel && !mouseClipped_) {
-    hadPrevClipRect_ = (GetClipCursor(&prevClipRect_) != FALSE);
-
-    POINT pt{};
-    GetCursorPos(&pt);
-    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    RECT target{0, 0, 1, 1};
-    if (GetMonitorInfoW(mon, &mi)) {
-        target = {mi.rcWork.left, mi.rcWork.top, mi.rcWork.left + 1, mi.rcWork.top + 1};
-    }
-
-    mouseClipped_ = (ClipCursor(&target) != FALSE);
-}
-
-return true;
-}
-
-void InputManager::stopMouseCapture() {
-if (mouseClipped_) {
-    ClipCursor(hadPrevClipRect_ ? &prevClipRect_ : nullptr);
-    mouseClipped_ = false;
-    hadPrevClipRect_ = false;
-}
-
-if (rawMouseRegistered_ && rawMouseHwnd_) {
-    RAWINPUTDEVICE rid{};
-    rid.usUsagePage = 0x01;
-    rid.usUsage = 0x02;
-    rid.dwFlags = RIDEV_REMOVE;
-    rid.hwndTarget = nullptr;
-    RegisterRawInputDevices(&rid, 1, sizeof(rid));
-    rawMouseRegistered_ = false;
-}
-}
     #endif
 #endif
 
@@ -263,6 +601,17 @@ void InputManager::pullingCycle() {
         head.store(h, std::memory_order_release);
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
+
+    #if TOK_HAS_MOUSE
+    if(m_isCaptured.load(std::memory_order_relaxed)) {
+        #if defined(_WIN32)
+            destroyRawMouseWindow();
+        #endif
+        #if defined(__linux__) && TOK_HAS_X11 
+            stopX11MouseCapture();
+        #endif
+    }
+    #endif
 }
 
 void InputManager::pullInput() {
@@ -273,63 +622,111 @@ void InputManager::pullInput() {
     DWORD available = 0;
     if (m_term.hConsoleIn != nullptr && m_term.hConsoleIn != INVALID_HANDLE_VALUE &&
         GetNumberOfConsoleInputEvents(m_term.hConsoleIn, &available) && available > 0) {
-        INPUT_RECORD records[64];
-        DWORD readCount = 0;
-        if (ReadConsoleInput(m_term.hConsoleIn, records, 64, &readCount)) {
-            for (DWORD i = 0; i < readCount; ++i) {
-                const INPUT_RECORD& rec = records[i];
+            INPUT_RECORD records[64];
+            DWORD readCount = 0;
+            if (ReadConsoleInput(m_term.hConsoleIn, records, 64, &readCount)) {
+                for (DWORD i = 0; i < readCount; ++i) {
+                    const INPUT_RECORD& rec = records[i];
         #if TOK_HAS_KEYBOARD
-                if (rec.EventType == KEY_EVENT) {
-                    const KEY_EVENT_RECORD& c = rec.Event.KeyEvent;
-                    const uint16_t keyCode = static_cast<uint16_t>(ctk(c.wVirtualKeyCode));
-                    const bool keyState = (c.bKeyDown != FALSE);
+                    if (rec.EventType == KEY_EVENT) {
+                        const KEY_EVENT_RECORD& c = rec.Event.KeyEvent;
+                        const uint16_t keyCode = static_cast<uint16_t>(ctk(c.wVirtualKeyCode));
+                        const bool keyState = (c.bKeyDown != FALSE);
 
-                    if (m_prevKbdStates.get(keyCode) != keyState) {
-                        m_transferBuffer.push_back(KeyEvent{1U, keyCode, keyState});
+                        if (m_prevKbdStates.get(keyCode) != keyState) {
+                            m_transferBuffer.push_back(KeyEvent{1U, keyCode, keyState});
+                        }
+                        m_prevKbdStates.set(keyCode, keyState);
                     }
-                    m_prevKbdStates.set(keyCode, keyState);
-                }
         #endif
         #if TOK_HAS_MOUSE
-                if (rec.EventType == MOUSE_EVENT) {
-                    const MOUSE_EVENT_RECORD& m = rec.Event.MouseEvent;
+                            
+                    // mouse clicks coordinates and scroll delta
+                    if (rec.EventType == MOUSE_EVENT) {
+                        const MOUSE_EVENT_RECORD& m = rec.Event.MouseEvent;
 
-                    if ((m.dwEventFlags & MOUSE_WHEELED) != 0) {
-                        const int16_t scrollDelta = static_cast<int16_t>(HIWORD(m.dwButtonState)) / 120;
-                        m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
-                            2U, static_cast<uint16_t>(MouseKey::Count), false, scrollDelta
-                        }));
-                    }
+                        if ((m.dwEventFlags & MOUSE_WHEELED) != 0) {
+                            const int16_t scrollDelta = static_cast<int16_t>(HIWORD(m.dwButtonState)) / 120;
+                            m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
+                                2U, static_cast<uint16_t>(MouseKey::Count), false, scrollDelta
+                            }));
+                        }
 
-                    if ((m.dwEventFlags & MOUSE_MOVED) != 0) {
-                        mouseX = static_cast<uint16_t>(m.dwMousePosition.X);
-                        mouseY = static_cast<uint16_t>(m.dwMousePosition.Y);
-                    }
+                        if ((m.dwEventFlags & MOUSE_MOVED) != 0) {
+                            mouseX = static_cast<uint16_t>(m.dwMousePosition.X);
+                            mouseY = static_cast<uint16_t>(m.dwMousePosition.Y);
+                        }
 
-                    const DWORD buttons = LOWORD(m.dwButtonState);
+                        const DWORD buttons = LOWORD(m.dwButtonState);
 
-                    if ((buttons & FROM_LEFT_1ST_BUTTON_PRESSED) != (prevMouseBtnsState & FROM_LEFT_1ST_BUTTON_PRESSED)) {
-                        m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
-                            2U, static_cast<uint16_t>(MouseKey::Left), (buttons & FROM_LEFT_1ST_BUTTON_PRESSED) != 0, 0
-                        }));
-                    }
-                    if ((buttons & FROM_LEFT_2ND_BUTTON_PRESSED) != (prevMouseBtnsState & FROM_LEFT_2ND_BUTTON_PRESSED)) {
-                        m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
-                            2U, static_cast<uint16_t>(MouseKey::Middle), (buttons & FROM_LEFT_2ND_BUTTON_PRESSED) != 0, 0
-                        }));
-                    }
-                    if ((buttons & RIGHTMOST_BUTTON_PRESSED) != (prevMouseBtnsState & RIGHTMOST_BUTTON_PRESSED)) {
-                        m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
-                            2U, static_cast<uint16_t>(MouseKey::Right), (buttons & RIGHTMOST_BUTTON_PRESSED) != 0, 0
-                        }));
-                    }
+                        if ((buttons & FROM_LEFT_1ST_BUTTON_PRESSED) != (prevMouseBtnsState & FROM_LEFT_1ST_BUTTON_PRESSED)) {
+                            m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
+                                2U, static_cast<uint16_t>(MouseKey::Left), (buttons & FROM_LEFT_1ST_BUTTON_PRESSED) != 0, 0
+                            }));
+                        }
+                        if ((buttons & FROM_LEFT_2ND_BUTTON_PRESSED) != (prevMouseBtnsState & FROM_LEFT_2ND_BUTTON_PRESSED)) {
+                            m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
+                                2U, static_cast<uint16_t>(MouseKey::Middle), (buttons & FROM_LEFT_2ND_BUTTON_PRESSED) != 0, 0
+                            }));
+                        }
+                        if ((buttons & RIGHTMOST_BUTTON_PRESSED) != (prevMouseBtnsState & RIGHTMOST_BUTTON_PRESSED)) {
+                            m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
+                                2U, static_cast<uint16_t>(MouseKey::Right), (buttons & RIGHTMOST_BUTTON_PRESSED) != 0, 0
+                            }));
+                        }
 
-                    prevMouseBtnsState = buttons;
+                        prevMouseBtnsState = buttons;
                 }
         #endif
             }
         }
     }
+
+        #if TOK_HAS_MOUSE
+    // mouse capture logic
+    if(m_needCapture.load(std::memory_order_relaxed) && m_isFirstCaptureOn.load(std::memory_order_relaxed)) { // first activation with window creating
+        if(createRawMouseWindow()) m_isFirstCaptureOn.store(false, std::memory_order_relaxed);
+    }
+    if(m_needCapture.load(std::memory_order_relaxed) && !m_isCaptured.load(std::memory_order_relaxed)){       // mouse capture turn on
+        if (TerminalHandler::IsConsoleInFocus() && startMouseCapture(true)) {
+            m_isCaptured.store(true, std::memory_order_relaxed);
+        }
+    }
+    if(!m_needCapture.load(std::memory_order_relaxed) && m_isCaptured.load(std::memory_order_relaxed)){       // mouse capture turn off
+        stopMouseCapture();
+        m_isCaptured.store(false, std::memory_order_relaxed);       
+    }
+    if(m_isCaptured.load(std::memory_order_relaxed)){                         // mouse capture process
+        if (!TerminalHandler::IsConsoleInFocus()) {
+            stopMouseCapture();
+            m_isCaptured.store(false, std::memory_order_relaxed);
+            uninstallMouseHook();
+        } else {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                DispatchMessageW(&msg);
+            }
+            const uint32_t buttons = g_hookMouseBtns.load(std::memory_order_acquire);
+            if ((buttons & FROM_LEFT_1ST_BUTTON_PRESSED) != (prevMouseBtnsState & FROM_LEFT_1ST_BUTTON_PRESSED)) {
+                m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
+                    2U, static_cast<uint16_t>(MouseKey::Left), (buttons & FROM_LEFT_1ST_BUTTON_PRESSED) != 0, 0
+                }));
+            }
+            if ((buttons & FROM_LEFT_2ND_BUTTON_PRESSED) != (prevMouseBtnsState & FROM_LEFT_2ND_BUTTON_PRESSED)) {
+                m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
+                    2U, static_cast<uint16_t>(MouseKey::Middle), (buttons & FROM_LEFT_2ND_BUTTON_PRESSED) != 0, 0
+                }));
+            }
+            if ((buttons & RIGHTMOST_BUTTON_PRESSED) != (prevMouseBtnsState & RIGHTMOST_BUTTON_PRESSED)) {
+                m_transferBuffer.push_back(static_cast<KeyEvent>(MouseEvent{
+                    2U, static_cast<uint16_t>(MouseKey::Right), (buttons & RIGHTMOST_BUTTON_PRESSED) != 0, 0
+                }));
+            }
+            prevMouseBtnsState = buttons;
+        }
+    }
+        #endif
+
     #endif
 
     #if TOK_HAS_GAMEPAD
@@ -897,6 +1294,22 @@ void InputManager::pullInput() {
     }
 
     m_linuxSeqBuf.erase(0, i);
+
+    #if TOK_HAS_MOUSE && TOK_HAS_X11
+        const bool needCap = m_needCapture.load(std::memory_order_relaxed);
+        const bool isCap = m_isCaptured.load(std::memory_order_relaxed);
+
+        if (needCap && !isCap) {
+            if (startX11MouseCapture()) {
+                m_isCaptured.store(true, std::memory_order_relaxed);
+            }
+        } else if (!needCap && isCap) {
+            stopX11MouseCapture();
+            m_isCaptured.store(false, std::memory_order_relaxed);
+        } else if (isCap) {
+            pollX11MouseCapture();
+        }
+    #endif
 
         #if TOK_HAS_KEYBOARD
     for (uint16_t code = 0; code < static_cast<uint16_t>(KeyboardKey::Count); ++code) {

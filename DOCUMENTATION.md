@@ -177,6 +177,23 @@ Registers a callback for mouse wheel scroll events. The argument is the normaliz
 #### `void clearMouseScrollCallback()`
 
 Removes the registered mouse scroll callback.
+#### `void setMouseCapture(bool c) noexcept`
+
+Requests enabling (`true`) or disabling (`false`) relative mouse capture for 3D camera/view control. If capture cannot be acquired, this is a silent no-op.
+
+When enabled, locks the cursor, enables unbounded relative motion, and prevents clicks from passing through to other windows. Losing focus on the terminal window disables capture; restoring focus re-enables it.
+
+- **Windows:** Locks the cursor at `(0, 0)` without hiding it (due to the current implementation) and does not restore the previous cursor position when capture is disabled.
+- **Linux / X11:** Focus-restore behavior is untested on Linux; X11 handling is not guaranteed.
+- **Wayland:** Not targeted by the current capture design; support is not guaranteed.
+
+> During testing on Linux/X11 (`XI_RawMotion`), problematic behavior was observed on certain virtualized/integrated pointer devices — specifically **VirtualBox mouse integration** (reporting large scaled/non-pixel values in `raw_values` instead of relative deltas) and configurations where secondary slave pointers (such as `ImExPS/2 Generic Explorer Mouse` under VM integration) emit button events without `XI_RawMotion`. No fallback is implemented for these cases.
+
+#### `void getMouseDelta(int64_t& dx, int64_t& dy)`
+
+Reads and resets to `0` the accumulated relative mouse movement deltas since the previous call.
+
+Values are unnormalized across systems due to OS settings, DPI, and polling rate. You can implement a sensitivity settings system on the client side.
 
 ### Gamepad Helpers
 
