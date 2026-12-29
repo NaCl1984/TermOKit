@@ -151,6 +151,8 @@ public:
 #if TOK_HAS_RENDERER
     void printStr(const char* str) { renderer.printStr(str); }
     void printStr(const char* str, int cursorPosX, int cursorPosY) { renderer.printStr(str, cursorPosX, cursorPosY); }
+    void printStr(const char32_t* str);
+    void printStr(const char32_t* str, int cursorPosX, int cursorPosY);
     void printStr16Colors(const std::vector<ConBackChar>& str) { renderer.printStr16Colors(str); }
     void printStr16Colors(const std::vector<ConBackChar>& str, int cursorPosX, int cursorPosY) { renderer.printStr16Colors(str, cursorPosX, cursorPosY); }
 #endif
