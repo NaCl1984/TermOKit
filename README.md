@@ -4,7 +4,7 @@
 
 TermOKit is a C++11 static library that puts terminal control, rendering, input and audio behind one class: `tok::ConsoleBackend`.
 
-<!-- Add a demo GIF here: ![TermOKit demo](docs/demo.gif) -->
+![TermOKit demo](docs/demo.gif)
 
 ## Why TermOKit?
 
@@ -81,7 +81,7 @@ int main() {
 
 ## Documentation
 
-See [DOCUMENTATION.md](DOCUMENTATION.md) for the full API reference, public types and utility functions.
+See [DOCUMENTATION.md](docs/DOCUMENTATION.md) for the full API reference, public types and utility functions.
 
 ## Known Limitations
 
